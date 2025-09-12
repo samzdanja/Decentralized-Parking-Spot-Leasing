@@ -6,6 +6,11 @@
 (define-constant ERR_BOOKING_ACTIVE (err u105))
 (define-constant ERR_UNAUTHORIZED (err u106))
 
+(define-constant ERR_INVALID_RATING (err u200))
+(define-constant ERR_ALREADY_RATED (err u201))
+(define-constant ERR_CANNOT_RATE_OWN_SPOT (err u202))
+(define-constant ERR_BOOKING_NOT_COMPLETED (err u203))
+
 (define-data-var next-spot-id uint u1)
 (define-data-var next-booking-id uint u1)
 
@@ -174,5 +179,83 @@
         (asserts! (>= current-block booking-end-block) (err u108))
         (try! (end-booking booking-id))
         (ok true)
+    )
+)
+
+
+
+(define-map spot-ratings uint {
+    total-rating: uint,
+    rating-count: uint,
+    average-rating: uint
+})
+
+(define-map user-spot-ratings { renter: principal, spot-id: uint } bool)
+
+(define-public (rate-spot (booking-id uint) (rating uint))
+    (let (
+        (booking (unwrap! (map-get? bookings booking-id) ERR_BOOKING_NOT_FOUND))
+        (spot-id (get spot-id booking))
+        (spot (unwrap! (map-get? parking-spots spot-id) ERR_SPOT_NOT_FOUND))
+        (current-block stacks-block-height)
+        (booking-end-block (+ (get start-block booking) (get duration-blocks booking)))
+        (rating-key { renter: tx-sender, spot-id: spot-id })
+        (current-ratings (default-to { total-rating: u0, rating-count: u0, average-rating: u0 } 
+                                     (map-get? spot-ratings spot-id)))
+    )
+        (asserts! (is-eq tx-sender (get renter booking)) ERR_UNAUTHORIZED)
+        (asserts! (not (is-eq tx-sender (get owner spot))) ERR_CANNOT_RATE_OWN_SPOT)
+        (asserts! (>= current-block booking-end-block) ERR_BOOKING_NOT_COMPLETED)
+        (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+        (asserts! (is-none (map-get? user-spot-ratings rating-key)) ERR_ALREADY_RATED)
+        
+        (let (
+            (new-total (+ (get total-rating current-ratings) rating))
+            (new-count (+ (get rating-count current-ratings) u1))
+            (new-average (/ new-total new-count))
+        )
+            (map-set spot-ratings spot-id {
+                total-rating: new-total,
+                rating-count: new-count,
+                average-rating: new-average
+            })
+            (map-set user-spot-ratings rating-key true)
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-spot-rating (spot-id uint))
+    (map-get? spot-ratings spot-id)
+)
+
+(define-read-only (get-spot-average-rating (spot-id uint))
+    (match (map-get? spot-ratings spot-id)
+        ratings (some (get average-rating ratings))
+        none
+    )
+)
+
+(define-read-only (has-user-rated-spot (renter principal) (spot-id uint))
+    (is-some (map-get? user-spot-ratings { renter: renter, spot-id: spot-id }))
+)
+
+(define-read-only (get-top-rated-spots)
+    (let (
+        (spot-count (- (var-get next-spot-id) u1))
+        (result (list))
+    )
+        (fold check-spot-rating
+              (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20)
+              result)
+    )
+)
+
+(define-private (check-spot-rating (spot-id uint) (acc (list 20 { spot-id: uint, rating: uint })))
+    (match (map-get? spot-ratings spot-id)
+        ratings (if (>= (get average-rating ratings) u4)
+                    (unwrap-panic (as-max-len? (append acc { spot-id: spot-id, rating: (get average-rating ratings) }) u20))
+                    acc)
+        acc
     )
 )
