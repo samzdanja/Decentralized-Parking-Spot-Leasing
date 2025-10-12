@@ -11,6 +11,9 @@
 (define-constant ERR_CANNOT_RATE_OWN_SPOT (err u202))
 (define-constant ERR_BOOKING_NOT_COMPLETED (err u203))
 
+(define-constant ERR_INVALID_MULTIPLIER (err u300))
+(define-constant ERR_PRICING_NOT_ENABLED (err u301))
+
 (define-data-var next-spot-id uint u1)
 (define-data-var next-booking-id uint u1)
 
@@ -258,4 +261,104 @@
                     acc)
         acc
     )
+)
+
+
+(define-map spot-demand-metrics uint {
+    total-attempts: uint,
+    successful-bookings: uint,
+    last-booking-block: uint,
+    base-rate: uint
+})
+
+(define-map spot-pricing-settings uint {
+    dynamic-enabled: bool,
+    min-rate: uint,
+    max-rate: uint,
+    surge-multiplier: uint
+})
+
+(define-public (enable-dynamic-pricing (spot-id uint) (min-rate uint) (max-rate uint))
+    (let (
+        (spot (unwrap! (map-get? parking-spots spot-id) ERR_SPOT_NOT_FOUND))
+        (current-rate (get hourly-rate spot))
+    )
+        (asserts! (is-eq tx-sender (get owner spot)) ERR_NOT_OWNER)
+        (asserts! (< min-rate max-rate) ERR_INVALID_MULTIPLIER)
+        (map-set spot-pricing-settings spot-id {
+            dynamic-enabled: true,
+            min-rate: min-rate,
+            max-rate: max-rate,
+            surge-multiplier: u150
+        })
+        (map-set spot-demand-metrics spot-id {
+            total-attempts: u0,
+            successful-bookings: u0,
+            last-booking-block: stacks-block-height,
+            base-rate: current-rate
+        })
+        (ok true)
+    )
+)
+
+(define-public (record-booking-demand (spot-id uint) (successful bool))
+    (let (
+        (metrics (default-to { total-attempts: u0, successful-bookings: u0, last-booking-block: u0, base-rate: u1000 } 
+                             (map-get? spot-demand-metrics spot-id)))
+        (new-attempts (+ (get total-attempts metrics) u1))
+        (new-successes (if successful (+ (get successful-bookings metrics) u1) (get successful-bookings metrics)))
+    )
+        (map-set spot-demand-metrics spot-id {
+            total-attempts: new-attempts,
+            successful-bookings: new-successes,
+            last-booking-block: stacks-block-height,
+            base-rate: (get base-rate metrics)
+        })
+        (ok true)
+    )
+)
+
+(define-public (adjust-spot-price (spot-id uint))
+    (let (
+        (spot (unwrap! (map-get? parking-spots spot-id) ERR_SPOT_NOT_FOUND))
+        (settings (unwrap! (map-get? spot-pricing-settings spot-id) ERR_PRICING_NOT_ENABLED))
+        (metrics (unwrap! (map-get? spot-demand-metrics spot-id) ERR_PRICING_NOT_ENABLED))
+        (suggested-rate (unwrap! (calculate-suggested-rate spot-id) ERR_PRICING_NOT_ENABLED))
+    )
+        (asserts! (is-eq tx-sender (get owner spot)) ERR_NOT_OWNER)
+        (asserts! (get dynamic-enabled settings) ERR_PRICING_NOT_ENABLED)
+        (map-set parking-spots spot-id (merge spot { hourly-rate: suggested-rate }))
+        (ok suggested-rate)
+    )
+)
+
+(define-read-only (calculate-suggested-rate (spot-id uint))
+    (match (map-get? spot-demand-metrics spot-id)
+        metrics (match (map-get? spot-pricing-settings spot-id)
+            settings (let (
+                (base (get base-rate metrics))
+                (demand-ratio (if (> (get total-attempts metrics) u0)
+                                 (/ (* (get successful-bookings metrics) u100) (get total-attempts metrics))
+                                 u50))
+                (adjusted-rate (if (>= demand-ratio u80)
+                                  (/ (* base (get surge-multiplier settings)) u100)
+                                  base))
+                (clamped-rate (if (> adjusted-rate (get max-rate settings))
+                                 (get max-rate settings)
+                                 (if (< adjusted-rate (get min-rate settings))
+                                     (get min-rate settings)
+                                     adjusted-rate)))
+            )
+                (ok clamped-rate))
+            (err u0))
+        (err u0)
+    )
+)
+
+(define-read-only (get-demand-metrics (spot-id uint))
+    (map-get? spot-demand-metrics spot-id)
+)
+
+(define-read-only (get-pricing-settings (spot-id uint))
+    (map-get? spot-pricing-settings spot-id)
 )
