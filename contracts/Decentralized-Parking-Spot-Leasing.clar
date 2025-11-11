@@ -14,6 +14,14 @@
 (define-constant ERR_INVALID_MULTIPLIER (err u300))
 (define-constant ERR_PRICING_NOT_ENABLED (err u301))
 
+(define-constant ERR_DISPUTE_NOT_FOUND (err u400))
+(define-constant ERR_DISPUTE_ALREADY_EXISTS (err u401))
+(define-constant ERR_DISPUTE_ALREADY_RESOLVED (err u402))
+(define-constant ERR_INVALID_DISPUTE_REASON (err u403))
+(define-constant ERR_DISPUTE_WINDOW_CLOSED (err u404))
+
+(define-constant DISPUTE_WINDOW_BLOCKS u144)
+
 (define-data-var next-spot-id uint u1)
 (define-data-var next-booking-id uint u1)
 
@@ -361,4 +369,83 @@
 
 (define-read-only (get-pricing-settings (spot-id uint))
     (map-get? spot-pricing-settings spot-id)
+)
+
+
+(define-map booking-disputes uint {
+    booking-id: uint,
+    disputer: principal,
+    reason: (string-ascii 200),
+    filed-at-block: uint,
+    is-resolved: bool,
+    refund-percentage: uint,
+    resolver: (optional principal)
+})
+
+(define-map dispute-evidence { dispute-id: uint, party: principal } (string-ascii 300))
+
+(define-data-var next-dispute-id uint u1)
+
+(define-public (file-dispute (booking-id uint) (reason (string-ascii 200)))
+    (let (
+        (booking (unwrap! (map-get? bookings booking-id) ERR_BOOKING_NOT_FOUND))
+        (spot-id (get spot-id booking))
+        (booking-end (+ (get start-block booking) (get duration-blocks booking)))
+        (dispute-id (var-get next-dispute-id))
+        (current-block stacks-block-height)
+    )
+        (asserts! (is-eq tx-sender (get renter booking)) ERR_UNAUTHORIZED)
+        (asserts! (<= current-block (+ booking-end DISPUTE_WINDOW_BLOCKS)) ERR_DISPUTE_WINDOW_CLOSED)
+        (asserts! (>= (len reason) u10) ERR_INVALID_DISPUTE_REASON)
+        
+        (map-set booking-disputes dispute-id {
+            booking-id: booking-id,
+            disputer: tx-sender,
+            reason: reason,
+            filed-at-block: current-block,
+            is-resolved: false,
+            refund-percentage: u0,
+            resolver: none
+        })
+        (var-set next-dispute-id (+ dispute-id u1))
+        (ok dispute-id)
+    )
+)
+
+(define-public (resolve-dispute (dispute-id uint) (refund-percentage uint))
+    (let (
+        (dispute (unwrap! (map-get? booking-disputes dispute-id) ERR_DISPUTE_NOT_FOUND))
+        (booking (unwrap! (map-get? bookings (get booking-id dispute)) ERR_BOOKING_NOT_FOUND))
+        (spot (unwrap! (map-get? parking-spots (get spot-id booking)) ERR_SPOT_NOT_FOUND))
+        (refund-amount (/ (* (get total-paid booking) refund-percentage) u100))
+    )
+        (asserts! (not (get is-resolved dispute)) ERR_DISPUTE_ALREADY_RESOLVED)
+        (asserts! (<= refund-percentage u100) ERR_INVALID_MULTIPLIER)
+        
+        (if (> refund-amount u0)
+            (try! (as-contract (stx-transfer? refund-amount tx-sender (get disputer dispute))))
+            true
+        )
+        
+        (map-set booking-disputes dispute-id (merge dispute { 
+            is-resolved: true, 
+            refund-percentage: refund-percentage,
+            resolver: (some tx-sender)
+        }))
+        (ok refund-amount)
+    )
+)
+
+(define-read-only (get-dispute-info (dispute-id uint))
+    (map-get? booking-disputes dispute-id)
+)
+
+(define-read-only (can-file-dispute (booking-id uint))
+    (match (map-get? bookings booking-id)
+        booking (let (
+            (booking-end (+ (get start-block booking) (get duration-blocks booking)))
+        )
+            (<= stacks-block-height (+ booking-end DISPUTE_WINDOW_BLOCKS)))
+        false
+    )
 )
